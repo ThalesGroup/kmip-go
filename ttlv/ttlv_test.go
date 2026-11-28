@@ -1170,3 +1170,129 @@ func TestTTLV_UnmarshalXML_errors(t *testing.T) {
 		})
 	}
 }
+
+func TestTTLV_ValidHeader(t *testing.T) {
+	tests := []struct {
+		name string
+		hex  string
+		err  error
+	}{
+		{
+			name: "valid empty structure",
+			hex:  "42 00 01 01 00 00 00 00",
+		},
+		{
+			name: "valid 16-byte structure",
+			hex:  "42 00 01 01 00 00 00 08 42 00 02 02 00 00 00 04",
+		},
+		{
+			name: "integer with large invalid length",
+			hex:  "42 00 01 02 00 C0 00 00",
+			err:  ErrInvalidLen,
+		},
+		{
+			name: "structure with non-8-byte-aligned length",
+			hex:  "42 00 01 01 00 00 00 03",
+			err:  ErrInvalidLen,
+		},
+		{
+			name: "negative length high bit set structure",
+			hex:  "42 00 01 01 80 00 00 00",
+			err:  ErrInvalidLen,
+		},
+		{
+			name: "negative length all ones bytestring",
+			hex:  "42 00 01 08 FF FF FF FF",
+			err:  ErrInvalidLen,
+		},
+		{
+			name: "negative length aligned biginteger",
+			hex:  "42 00 01 04 FF FF FF F8",
+			err:  ErrInvalidLen,
+		},
+		{
+			name: "length above MaxValueLen",
+			hex:  "42 00 01 08 7F FF FF F1",
+			err:  ErrInvalidLen,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := TTLV(Hex2bytes(tc.hex))
+			err := raw.ValidHeader()
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			// Ensure inspection/formatting helpers never panic on negative/huge lengths.
+			assert.NotPanics(t, func() {
+				_ = raw.ValueRaw()
+				var buf bytes.Buffer
+				_ = Print(&buf, "", "  ", raw)
+				buf.Reset()
+				_ = PrintPrettyHex(&buf, "", "  ", raw)
+			})
+		})
+	}
+}
+
+func TestTTLV_ValidHeaderMax(t *testing.T) {
+	// PoC header from report: Structure declaring 12 MiB (0x00C00000).
+	pocHeader := TTLV(Hex2bytes("42 00 01 01 00 C0 00 00"))
+	require.NoError(t, pocHeader.ValidHeader())
+	require.ErrorIs(t, pocHeader.ValidHeaderMax(DefaultMaxMessageSize), ErrMessageTooLarge)
+	require.NoError(t, pocHeader.ValidHeaderMax(-1))
+
+	// Exact boundary: DefaultMaxMessageSize (1 MiB) including 8-byte header -> value len 1048568.
+	atLimit := make([]byte, 8)
+	copy(atLimit[:4], Hex2bytes("42 00 01 01"))
+	binary.BigEndian.PutUint32(atLimit[4:8], uint32(DefaultMaxMessageSize-8))
+	require.NoError(t, TTLV(atLimit).ValidHeaderMax(DefaultMaxMessageSize))
+
+	// One 8-byte block over DefaultMaxMessageSize.
+	overLimit := make([]byte, 8)
+	copy(overLimit[:4], Hex2bytes("42 00 01 01"))
+	binary.BigEndian.PutUint32(overLimit[4:8], uint32(DefaultMaxMessageSize))
+	require.ErrorIs(t, TTLV(overLimit).ValidHeaderMax(DefaultMaxMessageSize), ErrMessageTooLarge)
+}
+
+func buildNestedStructure(depth int) TTLV {
+	// Innermost empty Structure (8 bytes) wrapped `depth` times.
+	cur := []byte{0x42, 0x00, 0x01, byte(TypeStructure), 0x00, 0x00, 0x00, 0x00}
+	for i := 0; i < depth; i++ {
+		next := make([]byte, 8+len(cur))
+		next[0], next[1], next[2], next[3] = 0x42, 0x00, 0x01, byte(TypeStructure)
+		binary.BigEndian.PutUint32(next[4:8], uint32(len(cur)))
+		copy(next[8:], cur)
+		cur = next
+	}
+	return TTLV(cur)
+}
+
+func TestTTLV_DeepNestingAndLinearValid(t *testing.T) {
+	// Depth == MaxDepth (64) must validate, marshal, and print linearly (not O(2^depth)).
+	deepValid := buildNestedStructure(MaxDepth)
+
+	start := time.Now()
+	require.NoError(t, deepValid.Valid())
+	_, err := json.Marshal(deepValid)
+	require.NoError(t, err)
+	_, err = xml.Marshal(deepValid)
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	require.NoError(t, Print(&buf, "", "  ", deepValid))
+	buf.Reset()
+	require.NoError(t, PrintPrettyHex(&buf, "", "  ", deepValid))
+	assert.Less(t, time.Since(start), time.Second, "deep nested operations should run in linear time")
+
+	// Depth == MaxDepth+1 (65) must be rejected with ErrMaxDepthExceeded.
+	tooDeep := buildNestedStructure(MaxDepth + 1)
+	require.ErrorIs(t, tooDeep.Valid(), ErrMaxDepthExceeded)
+	_, err = json.Marshal(tooDeep)
+	require.ErrorIs(t, err, ErrMaxDepthExceeded)
+	_, err = xml.Marshal(tooDeep)
+	require.ErrorIs(t, err, ErrMaxDepthExceeded)
+}

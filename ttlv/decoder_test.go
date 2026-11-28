@@ -2,11 +2,15 @@ package ttlv_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
+	"net"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -25,7 +29,7 @@ func TestUnmarshal_known(t *testing.T) {
 		}
 		t.Run(tname, func(t *testing.T) {
 			typ := reflect.ValueOf(sample.v).Type()
-			if typ.Kind() == reflect.Ptr {
+			if typ.Kind() == reflect.Pointer {
 				typ = typ.Elem()
 			}
 			v := reflect.New(typ).Interface()
@@ -579,4 +583,218 @@ func TestDecoder_DisallowUnknownFields(t *testing.T) {
 			require.True(t, merry.Is(err, ErrUnexpectedValue))
 		})
 	}
+}
+
+func TestDecoder_MaxMessageSize(t *testing.T) {
+	// PoC header from report: Structure declaring 12 MiB (0x00C00000).
+	pocHeader := Hex2bytes("42 00 01 01 00 C0 00 00")
+
+	t.Run("rejects PoC header immediately on open pipe", func(t *testing.T) {
+		r, w := net.Pipe()
+		defer r.Close()
+		defer w.Close()
+
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := w.Write(pocHeader)
+			writeErr <- err
+		}()
+
+		dec := NewDecoder(r)
+		_, err := dec.NextTTLV()
+		require.Error(t, err)
+		require.ErrorIs(t, err, ErrMessageTooLarge)
+		require.True(t, merry.Is(err, ErrMessageTooLarge))
+		require.NoError(t, <-writeErr)
+	})
+
+	t.Run("rejects oversized ByteString TextString and BigInteger headers", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			typ  Type
+		}{
+			{name: "ByteString", typ: TypeByteString},
+			{name: "TextString", typ: TypeTextString},
+			{name: "BigInteger", typ: TypeBigInteger},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				hdr := []byte{0x42, 0x00, 0x01, byte(tc.typ), 0x00, 0xC0, 0x00, 0x00}
+				dec := NewDecoder(bytes.NewReader(hdr))
+				_, err := dec.NextTTLV()
+				require.ErrorIs(t, err, ErrMessageTooLarge)
+			})
+		}
+	})
+
+	t.Run("custom limit and Reset preservation", func(t *testing.T) {
+		smallMsg, err := Marshal(Value{Tag: TagComment, Value: "hello"})
+		require.NoError(t, err)
+
+		largeMsg, err := Marshal(Value{Tag: TagComment, Value: string(bytes.Repeat([]byte("a"), 300))})
+		require.NoError(t, err)
+
+		dec := NewDecoder(bytes.NewReader(smallMsg))
+		dec.MaxMessageSize = 256
+		dec.DisallowExtraValues = true
+
+		got, err := dec.NextTTLV()
+		require.NoError(t, err)
+		assert.Equal(t, smallMsg, got)
+
+		// Reset must preserve MaxMessageSize and DisallowExtraValues.
+		dec.Reset(bytes.NewReader(largeMsg))
+		assert.Equal(t, 256, dec.MaxMessageSize)
+		assert.True(t, dec.DisallowExtraValues)
+
+		_, err = dec.NextTTLV()
+		require.ErrorIs(t, err, ErrMessageTooLarge)
+	})
+
+	t.Run("Unmarshal rejects truncated header declaring oversized body", func(t *testing.T) {
+		var v interface{}
+		err := Unmarshal(pocHeader, &v)
+		require.ErrorIs(t, err, ErrValueTruncated)
+	})
+}
+
+func TestDecoder_MaxDepth(t *testing.T) {
+	// Build a valid nested structure at MaxDepth and one at MaxDepth+1.
+	atLimit := buildNestedStructure(MaxDepth)
+	tooDeep := buildNestedStructure(MaxDepth + 1)
+
+	var v Value
+	require.NoError(t, Unmarshal(atLimit, &v))
+
+	var v2 Value
+	require.ErrorIs(t, Unmarshal(tooDeep, &v2), ErrMaxDepthExceeded)
+
+	dec := NewDecoder(bytes.NewReader(tooDeep))
+	require.ErrorIs(t, dec.Decode(&v2), ErrMaxDepthExceeded)
+
+	// Direct DecodeValue must also enforce MaxDepth even without prior Valid().
+	dec2 := NewDecoder(nil)
+	require.ErrorIs(t, dec2.DecodeValue(&v2, tooDeep), ErrMaxDepthExceeded)
+}
+
+func TestDecoder_IncompleteLargeMessageMemoryBound(t *testing.T) {
+	// Reproduce the 3-connection net.Pipe PoC with MaxMessageSize raised above 12 MiB
+	// to verify that even when a large message is allowed, an incomplete body
+	// does not allocate 3 * 12 MiB upfront while waiting for body bytes.
+	pocHeader := Hex2bytes("42 00 01 01 00 C0 00 00")
+	const numConns = 3
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	type connPair struct {
+		r net.Conn
+		w net.Conn
+	}
+	conns := make([]connPair, 0, numConns)
+	done := make(chan error, numConns)
+
+	for i := 0; i < numConns; i++ {
+		r, w := net.Pipe()
+		conns = append(conns, connPair{r: r, w: w})
+
+		go func(c net.Conn) {
+			dec := NewDecoder(c)
+			dec.MaxMessageSize = 16 << 20
+			_, err := dec.NextTTLV()
+			done <- err
+		}(r)
+
+		_, err := w.Write(pocHeader)
+		require.NoError(t, err)
+	}
+
+	// Give the decoder goroutines a moment to enter the body read loop.
+	time.Sleep(20 * time.Millisecond)
+
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+
+	heapDelta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	assert.Less(t, heapDelta, int64(1<<20), "retained heap growth while waiting for 3x 12 MiB bodies should be < 1 MiB, got %d bytes", heapDelta)
+
+	for _, c := range conns {
+		_ = c.w.Close()
+	}
+	for i := 0; i < numConns; i++ {
+		err := <-done
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		_ = conns[i].r.Close()
+	}
+}
+
+func TestDecoder_LargeMessageAndPipelining(t *testing.T) {
+	payload := bytes.Repeat([]byte{0xAB}, 64*1024+3)
+	msg1, err := Marshal(Value{Tag: TagKeyMaterial, Value: payload})
+	require.NoError(t, err)
+
+	msg2, err := Marshal(Value{Tag: TagBatchCount, Value: int32(42)})
+	require.NoError(t, err)
+
+	combined := append(append([]byte(nil), msg1...), msg2...)
+
+	r, w := io.Pipe()
+	go func() {
+		defer w.Close()
+		// Write in small chunks to exercise incremental buffer growth across reads.
+		for off := 0; off < len(combined); off += 137 {
+			end := off + 137
+			if end > len(combined) {
+				end = len(combined)
+			}
+			if _, werr := w.Write(combined[off:end]); werr != nil {
+				return
+			}
+		}
+	}()
+
+	dec := NewDecoder(r)
+	got1, err := dec.NextTTLV()
+	require.NoError(t, err)
+	assert.Equal(t, msg1, got1)
+
+	got2, err := dec.NextTTLV()
+	require.NoError(t, err)
+	assert.Equal(t, msg2, got2)
+
+	_, err = dec.NextTTLV()
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestDecoder_TruncatedMessages(t *testing.T) {
+	t.Run("clean EOF at message boundary", func(t *testing.T) {
+		dec := NewDecoder(bytes.NewReader(nil))
+		_, err := dec.NextTTLV()
+		require.ErrorIs(t, err, io.EOF)
+		assert.False(t, errors.Is(err, io.ErrUnexpectedEOF))
+	})
+
+	t.Run("truncated header", func(t *testing.T) {
+		dec := NewDecoder(bytes.NewReader([]byte{0x42, 0x00, 0x01}))
+		_, err := dec.NextTTLV()
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	})
+
+	t.Run("truncated small body", func(t *testing.T) {
+		// Integer header (fullLen 16) with only 2 body bytes.
+		data := append(Hex2bytes("42 00 01 02 00 00 00 04"), 0x00, 0x01)
+		dec := NewDecoder(bytes.NewReader(data))
+		_, err := dec.NextTTLV()
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	})
+
+	t.Run("truncated large body", func(t *testing.T) {
+		// ByteString declaring 16 KiB with only 5 KiB provided.
+		data := make([]byte, 8+5*1024)
+		copy(data[:4], []byte{0x42, 0x00, 0x01, byte(TypeByteString)})
+		binary.BigEndian.PutUint32(data[4:8], 16*1024)
+		dec := NewDecoder(bytes.NewReader(data))
+		_, err := dec.NextTTLV()
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	})
 }

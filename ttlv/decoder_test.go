@@ -29,7 +29,7 @@ func TestUnmarshal_known(t *testing.T) {
 		}
 		t.Run(tname, func(t *testing.T) {
 			typ := reflect.ValueOf(sample.v).Type()
-			if typ.Kind() == reflect.Ptr {
+			if typ.Kind() == reflect.Pointer {
 				typ = typ.Elem()
 			}
 			v := reflect.New(typ).Interface()

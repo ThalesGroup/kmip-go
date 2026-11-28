@@ -227,7 +227,7 @@ func (dec *Decoder) Decode(v interface{}) error {
 // See Unmarshal for decoding rules.
 func (dec *Decoder) DecodeValue(v interface{}, ttlv TTLV) error {
 	val := reflect.ValueOf(v)
-	if val.Kind() != reflect.Ptr {
+	if val.Kind() != reflect.Pointer {
 		return merry.New("non-pointer passed to Decode")
 	}
 
@@ -243,12 +243,12 @@ func (dec *Decoder) unmarshal(val reflect.Value, ttlv TTLV) error {
 	// usefully addressable.
 	if val.Kind() == reflect.Interface && !val.IsNil() {
 		e := val.Elem()
-		if e.Kind() == reflect.Ptr && !e.IsNil() {
+		if e.Kind() == reflect.Pointer && !e.IsNil() {
 			val = e
 		}
 	}
 
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		if val.IsNil() {
 			val.Set(reflect.New(val.Type().Elem()))
 		}

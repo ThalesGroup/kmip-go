@@ -31,6 +31,22 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	// DefaultMaxMessageSize is the default maximum size in bytes of a single
+	// incoming KMIP request message accepted by Server.
+	DefaultMaxMessageSize = ttlv.DefaultMaxMessageSize
+
+	// DefaultReadTimeout is the default timeout for reading an incoming KMIP request.
+	DefaultReadTimeout = 60 * time.Second
+
+	// DefaultWriteTimeout is the default timeout for writing a KMIP response.
+	DefaultWriteTimeout = 60 * time.Second
+
+	// DefaultMaxConns is the default maximum number of concurrent connections
+	// accepted by Server.
+	DefaultMaxConns = 1024
+)
+
 var serverLog = flume.New("kmip_server")
 
 // Server serves KMIP protocol connections from a net.Listener.  Because KMIP is a connection-oriented
@@ -53,9 +69,94 @@ var serverLog = flume.New("kmip_server")
 type Server struct {
 	Handler ProtocolHandler
 
+	// MaxMessageSize limits the maximum size in bytes of a single incoming
+	// KMIP TTLV request message. If zero, DefaultMaxMessageSize (1 MiB) is used.
+	// If negative, no limit beyond ttlv.MaxValueLen is enforced.
+	MaxMessageSize int
+
+	// ReadHeaderTimeout is the amount of time allowed to read the 8-byte TTLV
+	// header once data begins arriving on a connection (and for TLS handshakes).
+	// If zero, ReadTimeout (or DefaultReadTimeout) is used.
+	// If negative, no header read timeout is applied.
+	ReadHeaderTimeout time.Duration
+
+	// ReadTimeout is the maximum duration for reading an entire KMIP request
+	// once bytes begin arriving (and for TLS handshakes if ReadHeaderTimeout is 0).
+	// If zero, DefaultReadTimeout is used.
+	// If negative, no read timeout is applied.
+	ReadTimeout time.Duration
+
+	// WriteTimeout is the maximum duration before timing out writes of a response
+	// (and TLS handshakes). If zero, DefaultWriteTimeout is used.
+	// If negative, no write timeout is applied.
+	WriteTimeout time.Duration
+
+	// IdleTimeout is the maximum amount of time to wait for the next request
+	// when waiting between requests on an open connection. If zero or negative,
+	// idle connections do not time out.
+	IdleTimeout time.Duration
+
+	// MaxConns limits the maximum number of concurrent active connections.
+	// If zero, DefaultMaxConns is used. If negative, no limit is enforced.
+	MaxConns int
+
 	mu         sync.Mutex
 	listeners  map[*net.Listener]struct{}
+	activeConn map[*conn]struct{}
+	doneChan   chan struct{}
 	inShutdown int32 // accessed atomically (non-zero means we're in Shutdown)
+}
+
+func (srv *Server) maxMessageSize() int {
+	if srv.MaxMessageSize == 0 {
+		return DefaultMaxMessageSize
+	}
+
+	return srv.MaxMessageSize
+}
+
+func (srv *Server) readTimeout() time.Duration {
+	if srv.ReadTimeout == 0 {
+		return DefaultReadTimeout
+	}
+	if srv.ReadTimeout < 0 {
+		return 0
+	}
+
+	return srv.ReadTimeout
+}
+
+func (srv *Server) readHeaderTimeout() time.Duration {
+	if srv.ReadHeaderTimeout == 0 {
+		return srv.readTimeout()
+	}
+	if srv.ReadHeaderTimeout < 0 {
+		return 0
+	}
+
+	return srv.ReadHeaderTimeout
+}
+
+func (srv *Server) writeTimeout() time.Duration {
+	if srv.WriteTimeout == 0 {
+		return DefaultWriteTimeout
+	}
+	if srv.WriteTimeout < 0 {
+		return 0
+	}
+
+	return srv.WriteTimeout
+}
+
+func (srv *Server) maxConns() int {
+	if srv.MaxConns == 0 {
+		return DefaultMaxConns
+	}
+	if srv.MaxConns < 0 {
+		return 0
+	}
+
+	return srv.MaxConns
 }
 
 // ErrServerClosed is returned by the Server's Serve, ServeTLS, ListenAndServe,
@@ -85,9 +186,25 @@ func (srv *Server) Serve(l net.Listener) error {
 	baseCtx := context.Background() // base is always background, per Issue 16220
 	ctx := baseCtx
 	// ctx := context.WithValue(baseCtx, ServerContextKey, srv)
+	var connSem chan struct{}
+	if maxC := srv.maxConns(); maxC > 0 {
+		connSem = make(chan struct{}, maxC)
+	}
+	doneChan := srv.getDoneChan()
 	for {
+		if connSem != nil {
+			select {
+			case connSem <- struct{}{}:
+			case <-doneChan:
+				return ErrServerClosed
+			}
+		}
+
 		rw, e := l.Accept()
 		if e != nil {
+			if connSem != nil {
+				<-connSem
+			}
 			if srv.shuttingDown() {
 				return ErrServerClosed
 			}
@@ -110,8 +227,20 @@ func (srv *Server) Serve(l net.Listener) error {
 		}
 		tempDelay = 0
 		c := &conn{server: srv, rwc: rw}
+		if !srv.trackConn(c, true) {
+			_ = rw.Close()
+			if connSem != nil {
+				<-connSem
+			}
+			return ErrServerClosed
+		}
 		// c.setState(c.rwc, StateNew) // before Serve can return
-		go c.serve(ctx)
+		go func() {
+			if connSem != nil {
+				defer func() { <-connSem }()
+			}
+			c.serve(ctx)
+		}()
 	}
 }
 
@@ -128,12 +257,12 @@ func (srv *Server) Close() error {
 	atomic.StoreInt32(&srv.inShutdown, 1)
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	// srv.closeDoneChanLocked()
+	srv.closeDoneChanLocked()
 	err := srv.closeListenersLocked()
-	// for c := range srv.activeConn {
-	// 	c.rwc.Close()
-	// 	delete(srv.activeConn, c)
-	// }
+	for c := range srv.activeConn {
+		c.close()
+		delete(srv.activeConn, c)
+	}
 	return err
 }
 
@@ -166,12 +295,12 @@ var shutdownPollInterval = 500 * time.Millisecond
 //
 // Once Shutdown has been called on a server, it may not be reused;
 // future calls to methods such as Serve will return ErrServerClosed.
-func (srv *Server) Shutdown(_ context.Context) error {
+func (srv *Server) Shutdown(ctx context.Context) error {
 	atomic.StoreInt32(&srv.inShutdown, 1)
 
 	srv.mu.Lock()
+	srv.closeDoneChanLocked()
 	lnerr := srv.closeListenersLocked()
-	// srv.closeDoneChanLocked()
 	// for _, f := range srv.onShutdown {
 	// 	go f()
 	// }
@@ -179,17 +308,71 @@ func (srv *Server) Shutdown(_ context.Context) error {
 
 	ticker := time.NewTicker(shutdownPollInterval)
 	defer ticker.Stop()
-	return lnerr
-	// for {
-	// 	if srv.closeIdleConns() {
-	// 		return lnerr
-	// 	}
-	// 	select {
-	// 	case <-ctx.Done():
-	// 		return ctx.Err()
-	// 	case <-ticker.C:
-	// 	}
-	// }
+	for {
+		if srv.closeIdleConns() {
+			return lnerr
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func (srv *Server) closeIdleConns() bool {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	quiescent := true
+	for c := range srv.activeConn {
+		if !c.idle.Load() {
+			quiescent = false
+			continue
+		}
+		c.close()
+		delete(srv.activeConn, c)
+	}
+	return quiescent
+}
+
+func (srv *Server) getDoneChan() <-chan struct{} {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	return srv.getDoneChanLocked()
+}
+
+func (srv *Server) getDoneChanLocked() chan struct{} {
+	if srv.doneChan == nil {
+		srv.doneChan = make(chan struct{})
+	}
+	return srv.doneChan
+}
+
+func (srv *Server) closeDoneChanLocked() {
+	ch := srv.getDoneChanLocked()
+	select {
+	case <-ch:
+		// Already closed. Don't close again.
+	default:
+		close(ch)
+	}
+}
+
+func (srv *Server) trackConn(c *conn, add bool) bool {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if srv.activeConn == nil {
+		srv.activeConn = make(map[*conn]struct{})
+	}
+	if add {
+		if srv.shuttingDown() {
+			return false
+		}
+		srv.activeConn[c] = struct{}{}
+	} else {
+		delete(srv.activeConn, c)
+	}
+	return true
 }
 
 func (srv *Server) closeListenersLocked() error {
@@ -242,10 +425,11 @@ type conn struct {
 	// cancelCtx cancels the connection-level context.
 	cancelCtx context.CancelFunc
 
-	// bufr reads from rwc.
+	// bufr reads from rwc and is shared with dec.
 	bufr *bufio.Reader
 	dec  *ttlv.Decoder
 
+	idle   atomic.Bool
 	server *Server
 }
 
@@ -273,21 +457,24 @@ func (c *conn) serve(ctx context.Context) {
 		cancelCtx()
 		// if !c.hijacked() {
 		c.close()
+		c.server.trackConn(c, false)
 		//	c.setState(c.rwc, StateClosed)
 		//}
 	}()
 
 	if tlsConn, ok := c.rwc.(*tls.Conn); ok {
-		// if d := c.server.ReadTimeout; d != 0 {
-		// 	c.rwc.SetReadDeadline(time.Now().Add(d))
-		// }
-		// if d := c.server.WriteTimeout; d != 0 {
-		// 	c.rwc.SetWriteDeadline(time.Now().Add(d))
-		// }
+		if d := c.server.readHeaderTimeout(); d > 0 {
+			_ = c.rwc.SetReadDeadline(time.Now().Add(d))
+		}
+		if d := c.server.writeTimeout(); d > 0 {
+			_ = c.rwc.SetWriteDeadline(time.Now().Add(d))
+		}
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			serverLog.Error("kmip: TLS handshake error", "remoteAddr", c.rwc.RemoteAddr(), "error", err)
 			return
 		}
+		_ = c.rwc.SetReadDeadline(time.Time{})
+		_ = c.rwc.SetWriteDeadline(time.Time{})
 		c.tlsState = new(tls.ConnectionState)
 		*c.tlsState = tlsConn.ConnectionState()
 		// if proto := c.tlsState.NegotiatedProtocol; validNPN(proto) {
@@ -300,8 +487,9 @@ func (c *conn) serve(ctx context.Context) {
 	}
 
 	// TODO: do we really need instance pooling here?  We expect KMIP connections to be long lasting
-	c.dec = ttlv.NewDecoder(c.rwc)
 	c.bufr = bufio.NewReader(c.rwc)
+	c.dec = ttlv.NewDecoder(c.bufr)
+	c.dec.MaxMessageSize = c.server.maxMessageSize()
 	// c.bufw = newBufioWriterSize(checkConnErrorWriter{c}, 4<<10)
 
 	for {
@@ -311,37 +499,13 @@ func (c *conn) serve(ctx context.Context) {
 		// c.setState(c.rwc, StateActive)
 		// }
 		if err != nil {
-			if merry.Is(err, io.EOF) {
+			if errors.Is(err, io.EOF) {
 				serverLog.Info("kmip: client closed connection", "remoteAddr", c.remoteAddr)
 				return
 			}
 
-			// TODO: do something with this error
-			panic(err)
-			// const errorHeaders= "\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n"
-			//
-			// if err == errTooLarge {
-			// 	// Their HTTP client may or may not be
-			// 	// able to read this if we're
-			// 	// responding to them and hanging up
-			// 	// while they're still writing their
-			// 	// request. Undefined behavior.
-			// 	const publicErr= "431 Request Header Fields Too Large"
-			// 	fmt.Fprintf(c.rwc, "HTTP/1.1 "+publicErr+errorHeaders+publicErr)
-			// 	c.closeWriteAndWait()
-			// 	return
-			// }
-			// if isCommonNetReadError(err) {
-			// 	return // don't reply
-			// }
-			//
-			// publicErr := "400 Bad Request"
-			// if v, ok := err.(badRequestError); ok {
-			// 	publicErr = publicErr + ": " + string(v)
-			// }
-			//
-			// fmt.Fprintf(c.rwc, "HTTP/1.1 "+publicErr+errorHeaders+publicErr)
-			// return
+			serverLog.Error("kmip: error reading request", "remoteAddr", c.remoteAddr, "error", err)
+			return
 		}
 
 		// Expect 100 Continue support
@@ -384,86 +548,67 @@ func (c *conn) serve(ctx context.Context) {
 		// cancelCtx()
 
 		// TODO: use recycled buffered writer
+		if d := c.server.writeTimeout(); d > 0 {
+			_ = c.rwc.SetWriteDeadline(time.Now().Add(d))
+		}
 		writer := bufio.NewWriter(c.rwc)
 		h.ServeKMIP(ctx, w, writer)
 		err = writer.Flush()
+		_ = c.rwc.SetWriteDeadline(time.Time{})
 		if err != nil {
-			// TODO: handle error
-			panic(err)
+			serverLog.Error("kmip: error writing response", "remoteAddr", c.remoteAddr, "error", err)
+			return
 		}
 
-		// serverHandler{c.server}.ServeHTTP(w, w.req)
-		// w.cancelCtx()
-		// if c.hijacked() {
-		// 	return
-		// }
-		// w.finishRequest()
-		// if !w.shouldReuseConnection() {
-		// 	if w.requestBodyLimitHit || w.closedRequestBodyEarly() {
-		// 		c.closeWriteAndWait()
-		// 	}
-		// 	return
-		// }
-		// c.setState(c.rwc, StateIdle)
-		// c.curReq.Store((*response)(nil))
-
-		// if !w.conn.server.doKeepAlives() {
-		// 	// We're in shutdown mode. We might've replied
-		// 	// to the user without "Connection: close" and
-		// 	// they might think they can send another
-		// 	// request, but such is life with HTTP/1.1.
-		// 	return
-		// }
-		//
-		// if d := c.server.idleTimeout(); d != 0 {
-		// 	c.rwc.SetReadDeadline(time.Now().Add(d))
-		// 	if _, err := c.bufr.Peek(4); err != nil {
-		// 		return
-		// 	}
-		// }
-		// c.rwc.SetReadDeadline(time.Time{})
+		if c.server.shuttingDown() {
+			return
+		}
 	}
 }
 
 // Read next request from connection.
 func (c *conn) readRequest(_ context.Context) (w *Request, err error) {
-	// if c.hijacked() {
-	// 	return nil, ErrHijacked
-	// }
+	if c.bufr.Buffered() == 0 {
+		c.idle.Store(true)
+		if c.server.IdleTimeout > 0 {
+			_ = c.rwc.SetReadDeadline(time.Now().Add(c.server.IdleTimeout))
+		} else {
+			_ = c.rwc.SetReadDeadline(time.Time{})
+		}
+		_, err := c.bufr.Peek(1)
+		c.idle.Store(false)
+		if err != nil {
+			return nil, merry.Wrap(err)
+		}
+	}
 
-	// var (
-	// 	wholeReqDeadline time.Time // or zero if none
-	// 	hdrDeadline      time.Time // or zero if none
-	// )
-	// t0 := time.Now()
-	// if d := c.server.readHeaderTimeout(); d != 0 {
-	// 	hdrDeadline = t0.Add(d)
-	// }
-	// if d := c.server.ReadTimeout; d != 0 {
-	// 	wholeReqDeadline = t0.Add(d)
-	// }
-	// c.rwc.SetReadDeadline(hdrDeadline)
-	// if d := c.server.WriteTimeout; d != 0 {
-	// 	defer func() {
-	// 		c.rwc.SetWriteDeadline(time.Now().Add(d))
-	// 	}()
-	// }
+	t0 := time.Now()
+	var hdrDeadline, wholeReqDeadline time.Time
+	if d := c.server.readHeaderTimeout(); d > 0 {
+		hdrDeadline = t0.Add(d)
+	}
+	if d := c.server.readTimeout(); d > 0 {
+		wholeReqDeadline = t0.Add(d)
+	}
+	_ = c.rwc.SetReadDeadline(hdrDeadline)
 
-	// c.r.setReadLimit(c.server.initialReadLimitSize())
-	// if c.lastMethod == "POST" {
-	//  RFC 7230 section 3 tolerance for old buggy clients.
-	// peek, _ := c.bufr.Peek(4) // ReadRequest will get err below
-	// c.bufr.Discard(numLeadingCRorLF(peek))
-	// }
+	header, err := c.bufr.Peek(8)
+	if err != nil {
+		if len(header) > 0 && errors.Is(err, io.EOF) {
+			return nil, merry.Wrap(io.ErrUnexpectedEOF)
+		}
+		return nil, merry.Wrap(err)
+	}
+
+	if !hdrDeadline.Equal(wholeReqDeadline) {
+		_ = c.rwc.SetReadDeadline(wholeReqDeadline)
+	}
+
 	ttlvVal, err := c.dec.NextTTLV()
+	_ = c.rwc.SetReadDeadline(time.Time{})
 	if err != nil {
 		return nil, err
 	}
-	// if err != nil {
-	// if c.r.hitReadLimit() {
-	// 	return nil, errTooLarge
-	// }
-	// }
 
 	// TODO: use pooling to recycle requests?
 	req := &Request{
@@ -472,13 +617,6 @@ func (c *conn) readRequest(_ context.Context) (w *Request, err error) {
 		LocalAddr:  c.localAddr,
 		TLS:        c.tlsState,
 	}
-
-	// c.r.setInfiniteReadLimit()
-
-	// Adjust the read deadline if necessary.
-	// if !hdrDeadline.Equal(wholeReqDeadline) {
-	// 	c.rwc.SetReadDeadline(wholeReqDeadline)
-	// }
 
 	return req, nil
 }
@@ -521,11 +659,16 @@ func coerceToTTLV(v interface{}) (ttlv.TTLV, error) {
 // method over than their own Decoders or Unmarshal().  This method
 // enforces rules about whether extra fields are allowed, and reuses
 // buffers for efficiency.
-func (r *Request) Unmarshal(ttlv ttlv.TTLV, into interface{}) error {
-	if len(ttlv) == 0 {
+func (r *Request) Unmarshal(ttlvVal ttlv.TTLV, into interface{}) error {
+	if len(ttlvVal) == 0 {
 		return nil
 	}
-	r.decoder.Reset(bytes.NewReader(ttlv))
+	if r.decoder == nil {
+		r.decoder = ttlv.NewDecoder(nil)
+		r.decoder.DisallowExtraValues = r.DisallowExtraValues
+	}
+	r.decoder.MaxMessageSize = max(ttlv.DefaultMaxMessageSize, len(ttlvVal))
+	r.decoder.Reset(bytes.NewReader(ttlvVal))
 	return r.decoder.Decode(into)
 }
 
@@ -775,7 +918,7 @@ func (h *StandardProtocolHandler) ServeKMIP(ctx context.Context, req *Request, w
 		_, err = resp.buf.WriteTo(writer)
 	}
 	if err != nil {
-		panic(err)
+		logger.Error("kmip: error writing response", "error", err)
 	}
 
 	releaseResponse(resp)

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -27,6 +28,14 @@ const (
 	lenEnumeration = 4
 	lenBool        = 8
 	lenHeader      = lenTag + 1 + lenLen // tag + type + len
+
+	// MaxValueLen is the maximum non-negative 32-bit signed value length
+	// whose 8-byte header and 8-byte alignment padding fit in a signed 32-bit int.
+	MaxValueLen = math.MaxInt32 - lenHeader - 7
+
+	// DefaultMaxMessageSize is the default maximum size in bytes of a complete
+	// TTLV message (header + padded value) accepted by Decoder.
+	DefaultMaxMessageSize = 1 << 20
 )
 
 var (
@@ -35,6 +44,7 @@ var (
 	ErrInvalidLen      = errors.New("invalid length")
 	ErrInvalidType     = errors.New("invalid KMIP type")
 	ErrInvalidTag      = errors.New("invalid tag")
+	ErrMessageTooLarge = errors.New("message exceeds maximum allowed size")
 )
 
 // TTLV is a byte slice that begins with a TTLV encoded block.  The methods of TTLV operate on the
@@ -85,7 +95,7 @@ func (t TTLV) Len() int {
 		return 0
 	}
 
-	return int(binary.BigEndian.Uint32(t[4:8]))
+	return int(int32(binary.BigEndian.Uint32(t[4:8]))) //nolint:gosec
 }
 
 // FullLen returns the expected length of the entire TTLV block (header + value), based
@@ -119,13 +129,13 @@ func (t TTLV) FullLen() int {
 // the TTLV slice, all the remaining bytes in the slice will be returned,
 // but it will not panic.
 func (t TTLV) ValueRaw() []byte {
-	// don't panic if the value is truncated
+	// don't panic if the value is truncated or length is negative/overflowing
 	l := t.Len()
-	if l == 0 {
+	if l <= 0 {
 		return nil
 	}
 
-	if len(t) < lenHeader+l {
+	if len(t)-lenHeader < l {
 		return t[lenHeader:]
 	}
 
@@ -285,23 +295,42 @@ func (t TTLV) ValidHeader() error {
 		return ErrInvalidTag
 	}
 
+	l := t.Len()
+	if l < 0 || l > MaxValueLen {
+		return ErrInvalidLen
+	}
+
 	switch t.Type() {
-	case TypeStructure, TypeTextString, TypeByteString:
-		// any length is valid
+	case TypeTextString, TypeByteString:
+		// length bounds already checked above
 	case TypeInteger, TypeEnumeration, TypeInterval:
-		if t.Len() != lenInt {
+		if l != lenInt {
 			return ErrInvalidLen
 		}
 	case TypeLongInteger, TypeBoolean, TypeDateTime, TypeDateTimeExtended:
-		if t.Len() != lenLongInt {
+		if l != lenLongInt {
 			return ErrInvalidLen
 		}
-	case TypeBigInteger:
-		if (t.Len() % 8) != 0 {
+	case TypeBigInteger, TypeStructure:
+		if (l % 8) != 0 {
 			return ErrInvalidLen
 		}
 	default:
 		return ErrInvalidType
+	}
+
+	return nil
+}
+
+// ValidHeaderMax checks whether the header is valid and whether the declared
+// full TTLV message length fits within maxMessageSize (if maxMessageSize > 0).
+func (t TTLV) ValidHeaderMax(maxMessageSize int) error {
+	if err := t.ValidHeader(); err != nil {
+		return err
+	}
+
+	if maxMessageSize > 0 && t.FullLen() > maxMessageSize {
+		return ErrMessageTooLarge
 	}
 
 	return nil

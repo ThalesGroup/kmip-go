@@ -10,6 +10,8 @@ import (
 	"github.com/ansel1/merry"
 )
 
+const initialReadAlloc = 4096
+
 var ErrUnexpectedValue = errors.New("no field was found to unmarshal value into")
 
 // Unmarshal parses TTLV encoded data and stores the result
@@ -136,7 +138,12 @@ var ErrUnexpectedValue = errors.New("no field was found to unmarshal value into"
 //
 // If after applying these rules no destination field is found, the KMIP value is ignored.
 func Unmarshal(ttlv TTLV, v interface{}) error {
-	return NewDecoder(bytes.NewReader(ttlv)).Decode(v)
+	dec := NewDecoder(bytes.NewReader(ttlv))
+	if len(ttlv) > dec.MaxMessageSize {
+		dec.MaxMessageSize = len(ttlv)
+	}
+
+	return dec.Decode(v)
 }
 
 // Unmarshaler knows how to unmarshal a ttlv value into itself.
@@ -156,6 +163,11 @@ type Decoder struct {
 	r                   io.Reader
 	bufr                *bufio.Reader
 	DisallowExtraValues bool
+	// MaxMessageSize is the maximum allowed size in bytes of a single TTLV
+	// message (header + padded value) read by NextTTLV.
+	// If zero, DefaultMaxMessageSize (1 MiB) is used.
+	// If negative, no limit beyond MaxValueLen is enforced.
+	MaxMessageSize int
 
 	currStruct reflect.Type
 	currField  string
@@ -163,18 +175,31 @@ type Decoder struct {
 
 func NewDecoder(r io.Reader) *Decoder {
 	return &Decoder{
-		r:    r,
-		bufr: bufio.NewReader(r),
+		r:              r,
+		bufr:           bufio.NewReader(r),
+		MaxMessageSize: DefaultMaxMessageSize,
 	}
+}
+
+func (dec *Decoder) maxMessageSize() int {
+	if dec.MaxMessageSize == 0 {
+		return DefaultMaxMessageSize
+	}
+
+	return dec.MaxMessageSize
 }
 
 // Reset resets the internal state of the decoder for reuse.
 func (dec *Decoder) Reset(r io.Reader) {
-	*dec = Decoder{
-		r:    r,
-		bufr: dec.bufr,
+	dec.r = r
+	dec.currStruct = nil
+	dec.currField = ""
+
+	if dec.bufr == nil {
+		dec.bufr = bufio.NewReader(r)
+	} else {
+		dec.bufr.Reset(r)
 	}
-	dec.bufr.Reset(r)
 }
 
 // Decode the first KMIP value from the reader into v.
@@ -446,35 +471,88 @@ func (dec *Decoder) unmarshalStructure(ttlv TTLV, val reflect.Value) error {
 
 // NextTTLV reads the next, full KMIP value off the reader.
 func (dec *Decoder) NextTTLV() (TTLV, error) {
-	// first, read the header
-	header, err := dec.bufr.Peek(8)
+	if dec.bufr == nil {
+		if dec.r == nil {
+			return nil, merry.Wrap(io.EOF)
+		}
+
+		dec.bufr = bufio.NewReader(dec.r)
+	}
+
+	// First, peek the 8-byte header without advancing the reader.
+	header, err := dec.bufr.Peek(lenHeader)
 	if err != nil {
+		if len(header) > 0 && errors.Is(err, io.EOF) {
+			return append(TTLV(nil), header...), merry.Wrap(io.ErrUnexpectedEOF)
+		}
+
 		return nil, merry.Wrap(err)
 	}
 
-	if err := TTLV(header).ValidHeader(); err != nil {
-		// bad header, abort
-		return TTLV(header), merry.Prependf(err, "invalid header: %v", TTLV(header))
+	if err := TTLV(header).ValidHeaderMax(dec.maxMessageSize()); err != nil {
+		// Copy header before returning since Peek's slice is backed by bufr's internal buffer.
+		hdrCopy := append(TTLV(nil), header...)
+		return hdrCopy, merry.Prependf(err, "invalid header: %s (%s/%d)", hdrCopy.Tag(), hdrCopy.Type(), hdrCopy.Len())
 	}
 
-	// allocate a buffer large enough for the entire message
 	fullLen := TTLV(header).FullLen()
-	buf := make([]byte, fullLen)
-
-	var totRead int
-
-	for {
-		n, err := dec.bufr.Read(buf[totRead:])
+	if fullLen <= initialReadAlloc || fullLen <= dec.bufr.Buffered() {
+		buf := make([]byte, fullLen)
+		n, err := io.ReadFull(dec.bufr, buf)
 		if err != nil {
-			return TTLV(buf), merry.Wrap(err)
+			return TTLV(buf[:n]), merry.Wrap(err)
 		}
 
-		totRead += n
-		if totRead >= fullLen {
-			// we've read off a single full message
-			return buf, nil
-		} // else keep reading
+		return TTLV(buf), nil
 	}
+
+	// Grow the buffer incrementally as bytes arrive so an incomplete large message
+	// cannot reserve fullLen bytes upfront before the body is actually sent.
+	initCap := dec.bufr.Buffered()
+	if initCap < initialReadAlloc {
+		initCap = initialReadAlloc
+	}
+	if initCap > fullLen {
+		initCap = fullLen
+	}
+
+	buf := make([]byte, 0, initCap)
+
+	for len(buf) < fullLen {
+		if len(buf) == cap(buf) {
+			newCap := cap(buf) * 2
+			if newCap > fullLen || newCap < cap(buf) {
+				newCap = fullLen
+			}
+
+			grown := make([]byte, len(buf), newCap)
+			copy(grown, buf)
+			buf = grown
+		}
+
+		readEnd := cap(buf)
+		if fullLen < readEnd {
+			readEnd = fullLen
+		}
+
+		n, err := dec.bufr.Read(buf[len(buf):readEnd])
+		if n > 0 {
+			buf = buf[:len(buf)+n]
+			if len(buf) == fullLen {
+				return TTLV(buf), nil
+			}
+		}
+
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+
+			return TTLV(buf), merry.Wrap(err)
+		}
+	}
+
+	return TTLV(buf), nil
 }
 
 func (dec *Decoder) newUnmarshalerError(ttlv TTLV, valType reflect.Type, cause error) merry.Error {

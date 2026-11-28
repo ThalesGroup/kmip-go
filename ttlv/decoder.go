@@ -2,7 +2,6 @@ package ttlv
 
 import (
 	"bufio"
-	"bytes"
 	"errors"
 	"io"
 	"reflect"
@@ -138,12 +137,16 @@ var ErrUnexpectedValue = errors.New("no field was found to unmarshal value into"
 //
 // If after applying these rules no destination field is found, the KMIP value is ignored.
 func Unmarshal(ttlv TTLV, v interface{}) error {
-	dec := NewDecoder(bytes.NewReader(ttlv))
-	if len(ttlv) > dec.MaxMessageSize {
-		dec.MaxMessageSize = len(ttlv)
+	if len(ttlv) == 0 {
+		return merry.Wrap(io.EOF)
 	}
 
-	return dec.Decode(v)
+	if err := ttlv.Valid(); err != nil {
+		return err
+	}
+
+	dec := &Decoder{}
+	return dec.DecodeValue(v, ttlv)
 }
 
 // Unmarshaler knows how to unmarshal a ttlv value into itself.
@@ -171,6 +174,7 @@ type Decoder struct {
 
 	currStruct reflect.Type
 	currField  string
+	depth      int
 }
 
 func NewDecoder(r io.Reader) *Decoder {
@@ -194,6 +198,7 @@ func (dec *Decoder) Reset(r io.Reader) {
 	dec.r = r
 	dec.currStruct = nil
 	dec.currField = ""
+	dec.depth = 0
 
 	if dec.bufr == nil {
 		dec.bufr = bufio.NewReader(r)
@@ -207,6 +212,10 @@ func (dec *Decoder) Reset(r io.Reader) {
 func (dec *Decoder) Decode(v interface{}) error {
 	ttlv, err := dec.NextTTLV()
 	if err != nil {
+		return err
+	}
+
+	if err := ttlv.Valid(); err != nil {
 		return err
 	}
 
@@ -417,6 +426,12 @@ func (dec *Decoder) unmarshal(val reflect.Value, ttlv TTLV) error {
 }
 
 func (dec *Decoder) unmarshalStructure(ttlv TTLV, val reflect.Value) error {
+	if dec.depth > MaxDepth {
+		return ErrMaxDepthExceeded
+	}
+	dec.depth++
+	defer func() { dec.depth-- }()
+
 	ti, err := getTypeInfo(val.Type())
 	if err != nil {
 		return dec.newUnmarshalerError(ttlv, val.Type(), err)
@@ -431,7 +446,7 @@ func (dec *Decoder) unmarshalStructure(ttlv TTLV, val reflect.Value) error {
 	// push currStruct (caller will pop)
 	dec.currStruct = val.Type()
 
-	for n := ttlv.ValueStructure(); n != nil; n = n.Next() {
+	for n := ttlv.ValueStructure(); n != nil; n = n.nextUnchecked() {
 		fldIdx := -1
 
 		for i := range fields {

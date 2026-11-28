@@ -1258,3 +1258,41 @@ func TestTTLV_ValidHeaderMax(t *testing.T) {
 	binary.BigEndian.PutUint32(overLimit[4:8], uint32(DefaultMaxMessageSize))
 	require.ErrorIs(t, TTLV(overLimit).ValidHeaderMax(DefaultMaxMessageSize), ErrMessageTooLarge)
 }
+
+func buildNestedStructure(depth int) TTLV {
+	// Innermost empty Structure (8 bytes) wrapped `depth` times.
+	cur := []byte{0x42, 0x00, 0x01, byte(TypeStructure), 0x00, 0x00, 0x00, 0x00}
+	for i := 0; i < depth; i++ {
+		next := make([]byte, 8+len(cur))
+		next[0], next[1], next[2], next[3] = 0x42, 0x00, 0x01, byte(TypeStructure)
+		binary.BigEndian.PutUint32(next[4:8], uint32(len(cur)))
+		copy(next[8:], cur)
+		cur = next
+	}
+	return TTLV(cur)
+}
+
+func TestTTLV_DeepNestingAndLinearValid(t *testing.T) {
+	// Depth == MaxDepth (64) must validate, marshal, and print linearly (not O(2^depth)).
+	deepValid := buildNestedStructure(MaxDepth)
+
+	start := time.Now()
+	require.NoError(t, deepValid.Valid())
+	_, err := json.Marshal(deepValid)
+	require.NoError(t, err)
+	_, err = xml.Marshal(deepValid)
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	require.NoError(t, Print(&buf, "", "  ", deepValid))
+	buf.Reset()
+	require.NoError(t, PrintPrettyHex(&buf, "", "  ", deepValid))
+	assert.Less(t, time.Since(start), time.Second, "deep nested operations should run in linear time")
+
+	// Depth == MaxDepth+1 (65) must be rejected with ErrMaxDepthExceeded.
+	tooDeep := buildNestedStructure(MaxDepth + 1)
+	require.ErrorIs(t, tooDeep.Valid(), ErrMaxDepthExceeded)
+	_, err = json.Marshal(tooDeep)
+	require.ErrorIs(t, err, ErrMaxDepthExceeded)
+	_, err = xml.Marshal(tooDeep)
+	require.ErrorIs(t, err, ErrMaxDepthExceeded)
+}

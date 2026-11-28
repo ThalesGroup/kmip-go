@@ -36,11 +36,20 @@ const (
 	// incoming KMIP request message accepted by Server.
 	DefaultMaxMessageSize = ttlv.DefaultMaxMessageSize
 
+	// DefaultReadHeaderTimeout is the default timeout for reading the 8-byte
+	// KMIP TTLV header, completing TLS handshakes, and waiting for the first
+	// byte on a newly accepted connection.
+	DefaultReadHeaderTimeout = 10 * time.Second
+
 	// DefaultReadTimeout is the default timeout for reading an incoming KMIP request.
 	DefaultReadTimeout = 60 * time.Second
 
 	// DefaultWriteTimeout is the default timeout for writing a KMIP response.
 	DefaultWriteTimeout = 60 * time.Second
+
+	// DefaultIdleTimeout is the default maximum duration an open connection may
+	// remain idle between requests.
+	DefaultIdleTimeout = 5 * time.Minute
 
 	// DefaultMaxConns is the default maximum number of concurrent connections
 	// accepted by Server.
@@ -75,34 +84,39 @@ type Server struct {
 	MaxMessageSize int
 
 	// ReadHeaderTimeout is the amount of time allowed to read the 8-byte TTLV
-	// header once data begins arriving on a connection (and for TLS handshakes).
-	// If zero, ReadTimeout (or DefaultReadTimeout) is used.
+	// header once data begins arriving on a connection, to complete TLS handshakes,
+	// and to wait for the first byte on a newly accepted connection.
+	// If zero, DefaultReadHeaderTimeout (10s) is used (capped at ReadTimeout if smaller).
 	// If negative, no header read timeout is applied.
 	ReadHeaderTimeout time.Duration
 
 	// ReadTimeout is the maximum duration for reading an entire KMIP request
-	// once bytes begin arriving (and for TLS handshakes if ReadHeaderTimeout is 0).
+	// once bytes begin arriving.
 	// If zero, DefaultReadTimeout is used.
 	// If negative, no read timeout is applied.
 	ReadTimeout time.Duration
 
 	// WriteTimeout is the maximum duration before timing out writes of a response
-	// (and TLS handshakes). If zero, DefaultWriteTimeout is used.
+	// (starting when response bytes begin writing to the connection, and for TLS handshakes).
+	// If zero, DefaultWriteTimeout is used.
 	// If negative, no write timeout is applied.
 	WriteTimeout time.Duration
 
 	// IdleTimeout is the maximum amount of time to wait for the next request
-	// when waiting between requests on an open connection. If zero or negative,
-	// idle connections do not time out.
+	// when waiting between requests on an open connection.
+	// If zero, DefaultIdleTimeout (5m) is used.
+	// If negative, idle connections do not time out.
 	IdleTimeout time.Duration
 
-	// MaxConns limits the maximum number of concurrent active connections.
+	// MaxConns limits the maximum number of concurrent active connections across
+	// all listeners served by this Server.
 	// If zero, DefaultMaxConns is used. If negative, no limit is enforced.
 	MaxConns int
 
 	mu         sync.Mutex
 	listeners  map[*net.Listener]struct{}
 	activeConn map[*conn]struct{}
+	connSem    chan struct{}
 	doneChan   chan struct{}
 	inShutdown int32 // accessed atomically (non-zero means we're in Shutdown)
 }
@@ -127,14 +141,17 @@ func (srv *Server) readTimeout() time.Duration {
 }
 
 func (srv *Server) readHeaderTimeout() time.Duration {
-	if srv.ReadHeaderTimeout == 0 {
-		return srv.readTimeout()
-	}
 	if srv.ReadHeaderTimeout < 0 {
 		return 0
 	}
+	if srv.ReadHeaderTimeout > 0 {
+		return srv.ReadHeaderTimeout
+	}
+	if d := srv.readTimeout(); d > 0 && d < DefaultReadHeaderTimeout {
+		return d
+	}
 
-	return srv.ReadHeaderTimeout
+	return DefaultReadHeaderTimeout
 }
 
 func (srv *Server) writeTimeout() time.Duration {
@@ -148,6 +165,17 @@ func (srv *Server) writeTimeout() time.Duration {
 	return srv.WriteTimeout
 }
 
+func (srv *Server) idleTimeout() time.Duration {
+	if srv.IdleTimeout == 0 {
+		return DefaultIdleTimeout
+	}
+	if srv.IdleTimeout < 0 {
+		return 0
+	}
+
+	return srv.IdleTimeout
+}
+
 func (srv *Server) maxConns() int {
 	if srv.MaxConns == 0 {
 		return DefaultMaxConns
@@ -157,6 +185,18 @@ func (srv *Server) maxConns() int {
 	}
 
 	return srv.MaxConns
+}
+
+func (srv *Server) getConnSem() chan struct{} {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if srv.connSem == nil {
+		if maxC := srv.maxConns(); maxC > 0 {
+			srv.connSem = make(chan struct{}, maxC)
+		}
+	}
+
+	return srv.connSem
 }
 
 // ErrServerClosed is returned by the Server's Serve, ServeTLS, ListenAndServe,
@@ -186,25 +226,11 @@ func (srv *Server) Serve(l net.Listener) error {
 	baseCtx := context.Background() // base is always background, per Issue 16220
 	ctx := baseCtx
 	// ctx := context.WithValue(baseCtx, ServerContextKey, srv)
-	var connSem chan struct{}
-	if maxC := srv.maxConns(); maxC > 0 {
-		connSem = make(chan struct{}, maxC)
-	}
+	connSem := srv.getConnSem()
 	doneChan := srv.getDoneChan()
 	for {
-		if connSem != nil {
-			select {
-			case connSem <- struct{}{}:
-			case <-doneChan:
-				return ErrServerClosed
-			}
-		}
-
 		rw, e := l.Accept()
 		if e != nil {
-			if connSem != nil {
-				<-connSem
-			}
 			if srv.shuttingDown() {
 				return ErrServerClosed
 			}
@@ -226,6 +252,14 @@ func (srv *Server) Serve(l net.Listener) error {
 			return e
 		}
 		tempDelay = 0
+		if connSem != nil {
+			select {
+			case connSem <- struct{}{}:
+			case <-doneChan:
+				_ = rw.Close()
+				return ErrServerClosed
+			}
+		}
 		c := &conn{server: srv, rwc: rw}
 		if !srv.trackConn(c, true) {
 			_ = rw.Close()
@@ -295,6 +329,8 @@ var shutdownPollInterval = 500 * time.Millisecond
 //
 // Once Shutdown has been called on a server, it may not be reused;
 // future calls to methods such as Serve will return ErrServerClosed.
+// As in net/http, closing an idle connection may race with a new request arriving
+// on that connection right as Shutdown runs.
 func (srv *Server) Shutdown(ctx context.Context) error {
 	atomic.StoreInt32(&srv.inShutdown, 1)
 
@@ -438,6 +474,21 @@ func (c *conn) close() {
 	_ = c.rwc.Close()
 }
 
+type deadlineWriter struct {
+	conn        net.Conn
+	timeout     time.Duration
+	deadlineSet bool
+}
+
+func (dw *deadlineWriter) Write(p []byte) (int, error) {
+	if !dw.deadlineSet && dw.timeout > 0 {
+		_ = dw.conn.SetWriteDeadline(time.Now().Add(dw.timeout))
+		dw.deadlineSet = true
+	}
+
+	return dw.conn.Write(p)
+}
+
 // Serve a new connection.
 func (c *conn) serve(ctx context.Context) {
 	ctx = flume.WithLogger(ctx, serverLog)
@@ -492,8 +543,10 @@ func (c *conn) serve(ctx context.Context) {
 	c.dec.MaxMessageSize = c.server.maxMessageSize()
 	// c.bufw = newBufioWriterSize(checkConnErrorWriter{c}, 4<<10)
 
+	firstReq := true
 	for {
-		w, err := c.readRequest(ctx)
+		w, err := c.readRequest(ctx, firstReq)
+		firstReq = false
 		// if c.r.remain != c.server.initialReadLimitSize() {
 		//  If we read any bytes off the wire, we're active.
 		// c.setState(c.rwc, StateActive)
@@ -548,13 +601,13 @@ func (c *conn) serve(ctx context.Context) {
 		// cancelCtx()
 
 		// TODO: use recycled buffered writer
-		if d := c.server.writeTimeout(); d > 0 {
-			_ = c.rwc.SetWriteDeadline(time.Now().Add(d))
-		}
-		writer := bufio.NewWriter(c.rwc)
+		dw := deadlineWriter{conn: c.rwc, timeout: c.server.writeTimeout()}
+		writer := bufio.NewWriter(&dw)
 		h.ServeKMIP(ctx, w, writer)
 		err = writer.Flush()
-		_ = c.rwc.SetWriteDeadline(time.Time{})
+		if dw.deadlineSet {
+			_ = c.rwc.SetWriteDeadline(time.Time{})
+		}
 		if err != nil {
 			serverLog.Error("kmip: error writing response", "remoteAddr", c.remoteAddr, "error", err)
 			return
@@ -567,11 +620,20 @@ func (c *conn) serve(ctx context.Context) {
 }
 
 // Read next request from connection.
-func (c *conn) readRequest(_ context.Context) (w *Request, err error) {
+func (c *conn) readRequest(_ context.Context, firstReq bool) (w *Request, err error) {
 	if c.bufr.Buffered() == 0 {
 		c.idle.Store(true)
-		if c.server.IdleTimeout > 0 {
-			_ = c.rwc.SetReadDeadline(time.Now().Add(c.server.IdleTimeout))
+		var waitTimeout time.Duration
+		if firstReq {
+			waitTimeout = c.server.readHeaderTimeout()
+			if idle := c.server.idleTimeout(); idle > 0 && (waitTimeout == 0 || idle < waitTimeout) {
+				waitTimeout = idle
+			}
+		} else {
+			waitTimeout = c.server.idleTimeout()
+		}
+		if waitTimeout > 0 {
+			_ = c.rwc.SetReadDeadline(time.Now().Add(waitTimeout))
 		} else {
 			_ = c.rwc.SetReadDeadline(time.Time{})
 		}
@@ -592,6 +654,8 @@ func (c *conn) readRequest(_ context.Context) (w *Request, err error) {
 	}
 	_ = c.rwc.SetReadDeadline(hdrDeadline)
 
+	// Peek the 8-byte header here under hdrDeadline before switching to wholeReqDeadline
+	// for the body read inside c.dec.NextTTLV().
 	header, err := c.bufr.Peek(8)
 	if err != nil {
 		if len(header) > 0 && errors.Is(err, io.EOF) {
@@ -663,13 +727,14 @@ func (r *Request) Unmarshal(ttlvVal ttlv.TTLV, into interface{}) error {
 	if len(ttlvVal) == 0 {
 		return nil
 	}
+	if err := ttlvVal.Valid(); err != nil {
+		return err
+	}
 	if r.decoder == nil {
 		r.decoder = ttlv.NewDecoder(nil)
-		r.decoder.DisallowExtraValues = r.DisallowExtraValues
 	}
-	r.decoder.MaxMessageSize = max(ttlv.DefaultMaxMessageSize, len(ttlvVal))
-	r.decoder.Reset(bytes.NewReader(ttlvVal))
-	return r.decoder.Decode(into)
+	r.decoder.DisallowExtraValues = r.DisallowExtraValues
+	return r.decoder.DecodeValue(into, ttlvVal)
 }
 
 func (r *Request) DecodePayload(v interface{}) error {
@@ -841,6 +906,8 @@ func (r *Response) errorResponse(reason kmip14.ResultReason, msg string) {
 			ResultMessage: msg,
 		},
 	}
+	r.ResponseHeader.BatchCount = len(r.BatchItem)
+	r.buf.Reset()
 }
 
 func (h *StandardProtocolHandler) handleRequest(ctx context.Context, req *Request, resp *Response) (logger flume.Logger) {
@@ -908,16 +975,18 @@ func (h *StandardProtocolHandler) ServeKMIP(ctx context.Context, req *Request, w
 	resp := newResponse()
 	logger := h.handleRequest(ctx, req, resp)
 
-	var err error
-	if h.LogTraffic {
-		ttlvV := resp.Bytes()
-
-		logger.Debug("traffic log", "request", req.TTLV.String(), "response", ttlv.TTLV(ttlvV).String())
-		_, err = writer.Write(ttlvV)
+	var ttlvV []byte
+	if resp.buf.Len() == 0 {
+		ttlvV = resp.Bytes()
 	} else {
-		_, err = resp.buf.WriteTo(writer)
+		ttlvV = resp.buf.Bytes()
 	}
-	if err != nil {
+
+	if h.LogTraffic {
+		logger.Debug("traffic log", "request", req.TTLV.String(), "response", ttlv.TTLV(ttlvV).String())
+	}
+
+	if _, err := writer.Write(ttlvV); err != nil {
 		logger.Error("kmip: error writing response", "error", err)
 	}
 

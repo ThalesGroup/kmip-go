@@ -653,8 +653,27 @@ func TestDecoder_MaxMessageSize(t *testing.T) {
 	t.Run("Unmarshal rejects truncated header declaring oversized body", func(t *testing.T) {
 		var v interface{}
 		err := Unmarshal(pocHeader, &v)
-		require.ErrorIs(t, err, ErrMessageTooLarge)
+		require.ErrorIs(t, err, ErrValueTruncated)
 	})
+}
+
+func TestDecoder_MaxDepth(t *testing.T) {
+	// Build a valid nested structure at MaxDepth and one at MaxDepth+1.
+	atLimit := buildNestedStructure(MaxDepth)
+	tooDeep := buildNestedStructure(MaxDepth + 1)
+
+	var v Value
+	require.NoError(t, Unmarshal(atLimit, &v))
+
+	var v2 Value
+	require.ErrorIs(t, Unmarshal(tooDeep, &v2), ErrMaxDepthExceeded)
+
+	dec := NewDecoder(bytes.NewReader(tooDeep))
+	require.ErrorIs(t, dec.Decode(&v2), ErrMaxDepthExceeded)
+
+	// Direct DecodeValue must also enforce MaxDepth even without prior Valid().
+	dec2 := NewDecoder(nil)
+	require.ErrorIs(t, dec2.DecodeValue(&v2, tooDeep), ErrMaxDepthExceeded)
 }
 
 func TestDecoder_IncompleteLargeMessageMemoryBound(t *testing.T) {

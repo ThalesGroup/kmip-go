@@ -798,3 +798,26 @@ func TestDecoder_TruncatedMessages(t *testing.T) {
 		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	})
 }
+
+func TestUnmarshal_byteStringTypeMismatch(t *testing.T) {
+	b, err := Marshal(Value{Tag: TagKeyMaterial, Value: []byte{0x01, 0x02, 0x03}})
+	require.NoError(t, err)
+
+	t.Run("string destination returns error", func(t *testing.T) {
+		var got string
+		err := Unmarshal(b, &got)
+		require.ErrorIs(t, err, ErrUnsupportedTypeError)
+	})
+
+	t.Run("slice of non-byte destination returns error", func(t *testing.T) {
+		var got []string
+		err := Unmarshal(b, &got)
+		require.ErrorIs(t, err, ErrUnsupportedTypeError)
+	})
+
+	t.Run("byte slice destination still decodes", func(t *testing.T) {
+		var got []byte
+		require.NoError(t, Unmarshal(b, &got))
+		assert.Equal(t, []byte{0x01, 0x02, 0x03}, got)
+	})
+}

@@ -339,7 +339,7 @@ func (dec *Decoder) unmarshal(val reflect.Value, ttlv TTLV) error {
 
 		val.Set(reflect.ValueOf(ttlv.ValueDateTime()))
 	case TypeByteString:
-		if val.Kind() != reflect.Slice && val.Type().Elem() != byteType {
+		if val.Kind() != reflect.Slice || val.Type().Elem() != byteType {
 			return typeMismatchErr()
 		}
 
